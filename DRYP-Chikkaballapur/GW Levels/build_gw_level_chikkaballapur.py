@@ -1,5 +1,7 @@
+import json
 import re
 from pathlib import Path
+import numpy as np
 import pandas as pd
 
 # -----------------------------------------------------------------------
@@ -11,6 +13,7 @@ ABY_INPUT_PATH = SCRIPT_DIR / "Raw Data" / "ABY_Combined.csv"
 CGWB_INPUT_PATH = SCRIPT_DIR / "Raw Data" / "CGWB_Combined.csv"
 KWRIS_INPUT_PATH = SCRIPT_DIR / "Raw Data" / "KWRIS_Table.csv"
 OUTPUT_PATH = SCRIPT_DIR / "ABY-KWRIS-CGWB_Combined.csv"
+LOOKUP_PATH = SCRIPT_DIR / "well_id_lookup.json"
 
 OUTPUT_COLUMNS = [
 	"source",
@@ -128,6 +131,7 @@ def load_cgwb(path: Path):
 def load_kwris(path: Path):
 	"""Read the KWRIS table and convert its water levels to negative depths."""
 	frame = read_csv(path)[OUTPUT_COLUMNS].copy()
+	frame[["latitude", "longitude"]] = frame[["latitude", "longitude"]].apply(pd.to_numeric, errors="coerce")
 	frame["water level"] = -pd.to_numeric(frame["water level"], errors="coerce").abs()
 	return frame
 
@@ -163,6 +167,54 @@ def drop_levels_below_depth(frame: pd.DataFrame):
 	return frame[~(level > depth)].reset_index(drop=True)
 
 
+def assign_unique_ids(frame: pd.DataFrame):
+	"""Round coordinates to 5 digits and group wells that are all strictly within 10 m of each other."""
+	frame[["latitude", "longitude"]] = frame[["latitude", "longitude"]].round(5)
+	keys = frame[["latitude", "longitude"]].drop_duplicates(ignore_index=True)
+	lat = np.radians(keys["latitude"].to_numpy())
+	lon = np.radians(keys["longitude"].to_numpy())
+	dlat = lat[:, None] - lat[None, :]
+	dlon = lon[:, None] - lon[None, :]
+	hav = np.sin(dlat / 2) ** 2 + np.cos(lat)[:, None] * np.cos(lat)[None, :] * np.sin(dlon / 2) ** 2
+	dist = 2 * 6371000 * np.arcsin(np.sqrt(hav))
+	groups: list[list[int]] = []
+	labels = np.empty(len(keys), dtype=int)
+	for i in range(len(keys)):
+		for g, members in enumerate(groups):
+			if np.all(dist[i, members] < 10):
+				members.append(i)
+				labels[i] = g
+				break
+		else:
+			groups.append([i])
+			labels[i] = len(groups) - 1
+	keys["cluster"] = labels
+	cluster = frame[["latitude", "longitude"]].merge(keys, on=["latitude", "longitude"], how="left")["cluster"]
+	numbers = pd.factorize(cluster.to_numpy())[0] + 1
+	position = list(frame.columns).index("well ID") + 1
+	frame.insert(position, "unique id", [f"WELL{n:05d}" for n in numbers])
+	return frame
+
+
+def build_id_lookup(frame: pd.DataFrame):
+	"""Map source well IDs to unique IDs and back, keeping every link found in the data."""
+	forward, reverse = {}, {}
+	for source, well_id, unique_id in frame[["source", "well ID", "unique id"]].itertuples(index=False):
+		unique_ids = forward.setdefault(source, {}).setdefault(well_id, [])
+		if unique_id not in unique_ids:
+			unique_ids.append(unique_id)
+		well_ids = reverse.setdefault(unique_id, {}).setdefault(source, [])
+		if well_id not in well_ids:
+			well_ids.append(well_id)
+	return {"source_to_unique": forward, "unique_to_source": reverse}
+
+
+def write_id_lookup(lookup: dict, path: Path):
+	"""Save the well ID lookup as JSON."""
+	with path.open("w", encoding="utf-8") as file:
+		json.dump(lookup, file, indent=2, ensure_ascii=False)
+
+
 def write_gw_level(frame: pd.DataFrame, path: Path):
 	"""Write the combined table without the index."""
 	frame.to_csv(path, index=False, encoding="utf-8")
@@ -175,6 +227,9 @@ def main():
 	duplicate_count = start_count - len(frame)
 	frame = drop_levels_below_depth(frame)
 	depth_count = start_count - duplicate_count - len(frame)
+	frame = assign_unique_ids(frame)
+	print(f"Unique wells identified: {frame['unique id'].nunique()}")
+	write_id_lookup(build_id_lookup(frame), LOOKUP_PATH)
 	write_gw_level(frame, OUTPUT_PATH)
 	print(f"Removed {duplicate_count} exact duplicate rows and {depth_count} rows deeper than the well depth")
 	print(f"Removed {start_count - len(frame)} rows in total")

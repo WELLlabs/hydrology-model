@@ -1,6 +1,7 @@
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
+import re
 from pathlib import Path
 from matplotlib.collections import LineCollection
 from matplotlib.lines import Line2D
@@ -20,13 +21,13 @@ import watershed_operations
 # version: v1, v2 (hourly and gapfilled datasets only)
 # Combine with + - * /, e.g. "AET ssebop daily 30m/refET era5 daily 10km"
 # Select one variable to show pixel traces.
-VARIABLES = ["Irr ssebop_era5 hourly 250m v2"]
-YEARS = list(range(2015, 2026))
-N_COLUMNS = 3
-SAVE_PLOT = False
+VARIABLES = ["GW ssebop_era5 hourly 250m v2"]
+YEARS = [2016, 2020, 2024]
+N_COLUMNS = 1
+SAVE_PLOT = True
 SHOW_PIXEL_SERIES = False
 
-PIXEL_ALPHA = 0.1
+PIXEL_ALPHA = 0.3
 PIXEL_LINEWIDTH = 0.35
 MAX_PIXEL_SERIES = 5000
 MEAN_LINEWIDTH = 2
@@ -36,6 +37,12 @@ SINGLE_MEAN_COLOR = "crimson"  # single dataset: contrasts with the pixel traces
 SINGLE_SD_COLOR = "gold"
 SUBPLOT_SIZE = (5, 2.5)  # width, height of each panel
 COLORS = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+OPERATOR_PATTERN = re.compile(r"\s*([+\-*/])\s*")
+METHOD_LABELS = {
+	"temporal": "Temporal gapfill",
+	"spatiotemporal": "Spatiotemporal gapfill",
+	"redistributed": "Redistributed",
+}
 
 # -----------------------------------------------------------------------
 # Functions
@@ -45,6 +52,24 @@ def load_series(variable, year):
 	"""Return dates and a (time, row, column) cube for a dataset or expression."""
 	series = watershed_operations.resolve_request(variable, year)
 	return series.dates, series.values, series.units
+
+
+def describe_variable(variable):
+	"""Return (base, method) labels, e.g. ('ETf ssebop_era5 [daily, 30m]', 'Raw')."""
+	base_parts, method_labels = [], []
+	for index, piece in enumerate(OPERATOR_PATTERN.split(variable.strip())):
+		if index % 2:
+			base_parts.append(f" {piece} ")
+			continue
+		data, source, timescale, resolution, *extras = piece.split()
+		versions = [word for word in extras if re.fullmatch(r"v\d+", word)]
+		methods = [word for word in extras if word not in versions]
+		label = METHOD_LABELS.get(methods[0], methods[0].capitalize()) if methods else "Raw"
+		if versions:
+			label += f" ({versions[0]})"
+		base_parts.append(f"{data} {source} [{timescale}, {resolution}]")
+		method_labels.append(label)
+	return "".join(base_parts), " / ".join(dict.fromkeys(method_labels))
 
 
 def parse_line_style(style):
@@ -135,19 +160,32 @@ def plot_years(years):
 		ax.set_visible(False)
 	single = len(VARIABLES) == 1
 	show_pixels = SHOW_PIXEL_SERIES and single
+	bases, methods = zip(*(describe_variable(variable) for variable in VARIABLES))
+	shared = len(set(bases)) == 1
 	handles = []
 	linestyle, marker = parse_line_style(MEAN_LINE_STYLE)
-	for index, variable in enumerate(VARIABLES):
+	for index, (base, method) in enumerate(zip(bases, methods)):
 		mean_color, sd_color = series_colors(COLORS[index % len(COLORS)], show_pixels)
-		mean_label = "Mean" if single else variable
-		sd_label = "±1 SD" if single else f"{variable} ±1 SD"
+		if single:
+			mean_label, sd_label = "Mean", "±1 SD"
+		elif shared:
+			mean_label, sd_label = method, f"{method} ±1 SD"
+		else:
+			mean_label = f"{base}: {method}"
+			sd_label = f"{mean_label} ±1 SD"
 		handles.extend([
 			Line2D([0], [0], color=mean_color, linewidth=MEAN_LINEWIDTH, linestyle=linestyle, marker=marker, label=mean_label),
 			Patch(facecolor=sd_color, alpha=SD_ALPHA, label=sd_label),
 		])
 	if show_pixels:
 		handles.append(Line2D([0], [0], color=COLORS[0], alpha=PIXEL_ALPHA, label="Pixel series (sample)"))
-	title = fig.suptitle(f"{', '.join(VARIABLES)}", fontsize=12, va="top", y=0.995)
+	if single:
+		title_text = f"{bases[0]}: {methods[0]}"
+	elif shared:
+		title_text = bases[0]
+	else:
+		title_text = "Dataset comparison"
+	title = fig.suptitle(title_text, fontsize=12, va="top", y=0.995)
 	title_bottom = title.get_window_extent().transformed(fig.transFigure.inverted()).y0
 	legend = fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, title_bottom - 0.005), ncol=1, frameon=False)
 	inverse = fig.transFigure.inverted()

@@ -1,19 +1,23 @@
-import csv
-import re
 from contextlib import ExitStack
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
-import matplotlib.pyplot as plt
 import numpy as np
+from bokeh.application import Application
+from bokeh.application.handlers.document_lifecycle import DocumentLifecycleHandler
+from bokeh.application.handlers.function import FunctionHandler
+from bokeh.events import Tap
+from bokeh.layouts import column, row
+from bokeh.models import (BasicTicker, ColorBar, ColumnDataSource, Div, HoverTool, Image, LinearColorMapper,
+                          NumeralTickFormatter, Range1d, Select, Slider, Span, Title)
+from bokeh.plotting import figure
+from bokeh.server.server import Server
+from matplotlib import colormaps
+from matplotlib.colors import to_hex
 from netCDF4 import Dataset, num2date
 from tqdm import tqdm
-from netcdf_to_geotiffs import (
-    coordinate_variable_name,
-    make_grid,
-    resolve_crs,
-    spatial_dimensions,
-)
+from netcdf_to_geotiffs import coordinate_variable_name, resolve_crs, spatial_dimensions
 
 # -----------------------------------------------------------------------
 # Configuration
@@ -22,24 +26,22 @@ from netcdf_to_geotiffs import (
 SCRIPT_DIR = Path(__file__).resolve().parent
 VARIABLES = ["wte"]
 INPUT_DATASETS: list[tuple[str, Path]] = [
-    ("run 1", SCRIPT_DIR / "OBF_hourly_grid_r1.nc"),
-    ("run 2", SCRIPT_DIR / "OBF_hourly_grid_r2.nc"),
-    ("run 3", SCRIPT_DIR / "OBF_hourly_grid_r3.nc")
+    ("run 1", SCRIPT_DIR / "ini_2" / "OBF_hourly_grid_r1.nc"),
+    ("run 2", SCRIPT_DIR / "ini_2" / "OBF_hourly_grid_r2.nc"),
+    ("run 3", SCRIPT_DIR / "ini_2" / "OBF_hourly_grid_r3.nc"),
 ]
-COMPARISON_PAIRS: list[tuple[str, str]] = [("run 1", "run 2"), ("run 2", "run 3")]
-OUTPUT_DIRECTORY = SCRIPT_DIR / "run comparison"
+COMPARISON_PAIRS: list[tuple[str, str]] = [("run 1", "run 2")]
 START_DATE: Optional[datetime] = None
 END_DATE: Optional[datetime] = None
 TIME_STEP = 1
 TIME_VARIABLE = "time"
+PORT = 5006
+OUTLIER_STD_DEVS = 3.0
+MAP_WIDTH = 600
 
 # -----------------------------------------------------------------------
 # Functions
 # -----------------------------------------------------------------------
-
-
-def slugify(label: str) -> str:
-    return re.sub(r"\W+", "_", label).strip("_").lower()
 
 
 def index_dataset(dataset: Dataset) -> dict[datetime, int]:
@@ -77,7 +79,46 @@ def select_timestamps(common: list[datetime]) -> list[datetime]:
     return selected[::TIME_STEP]
 
 
-def prepare_layer(dataset: Dataset, name: str) -> tuple[Any, Any, Any, tuple[int, int], bool, bool, tuple[int, int]]:
+def regular_step(values: np.ndarray, axis: str) -> float:
+    steps = np.diff(values)
+    if steps.size == 0 or steps[0] == 0 or not np.allclose(steps, steps[0]):
+        raise ValueError(f"{axis} coordinates must be regularly spaced and strictly monotonic.")
+    return abs(float(steps[0]))
+
+
+@dataclass(frozen=True)
+class Layer:
+    variable: Any
+    time_dimension: str
+    y_dimension: str
+    x_dimension: str
+    x: np.ndarray
+    y: np.ndarray
+    cell_x: float
+    cell_y: float
+    reverse_x: bool
+    reverse_y: bool
+    transpose_order: tuple[int, int]
+    crs: Any
+
+    @property
+    def left(self) -> float:
+        return float(self.x[0]) - self.cell_x / 2
+
+    @property
+    def bottom(self) -> float:
+        return float(self.y[0]) - self.cell_y / 2
+
+    @property
+    def width(self) -> float:
+        return self.x.size * self.cell_x
+
+    @property
+    def height(self) -> float:
+        return self.y.size * self.cell_y
+
+
+def prepare_layer(dataset: Dataset, name: str) -> Layer:
     if name not in dataset.variables:
         raise ValueError(f"Variable {name!r} not found in {dataset.filepath()}.")
     variable = dataset.variables[name]
@@ -85,222 +126,292 @@ def prepare_layer(dataset: Dataset, name: str) -> tuple[Any, Any, Any, tuple[int
     if time_dimension not in variable.dimensions or variable.ndim != 3:
         raise ValueError(f"Variable {name!r} must have one time and two spatial dimensions.")
     y_dimension, x_dimension = spatial_dimensions(dataset, variable, time_dimension)
-    x_name = coordinate_variable_name(dataset, x_dimension, None)
-    y_name = coordinate_variable_name(dataset, y_dimension, None)
-    x_coordinate = dataset.variables[x_name]
-    y_coordinate = dataset.variables[y_name]
+    x_coordinate = dataset.variables[coordinate_variable_name(dataset, x_dimension, None)]
+    y_coordinate = dataset.variables[coordinate_variable_name(dataset, y_dimension, None)]
     x_values = np.asarray(x_coordinate[:], dtype=np.float64)
     y_values = np.asarray(y_coordinate[:], dtype=np.float64)
-    transform, reverse_x, reverse_y = make_grid(x_values, y_values)
-    crs = resolve_crs(dataset, variable, x_coordinate, y_coordinate)
+    cell_x = regular_step(x_values, "X")
+    cell_y = regular_step(y_values, "Y")
+    reverse_x = bool(x_values[0] > x_values[-1])
+    reverse_y = bool(y_values[0] > y_values[-1])
     remaining = [dimension for dimension in variable.dimensions if dimension != time_dimension]
-    transpose_order = (remaining.index(y_dimension), remaining.index(x_dimension))
-    return variable, transform, crs, (len(y_values), len(x_values)), reverse_x, reverse_y, transpose_order
+    return Layer(
+        variable=variable,
+        time_dimension=time_dimension,
+        y_dimension=y_dimension,
+        x_dimension=x_dimension,
+        x=x_values[::-1] if reverse_x else x_values,
+        y=y_values[::-1] if reverse_y else y_values,
+        cell_x=cell_x,
+        cell_y=cell_y,
+        reverse_x=reverse_x,
+        reverse_y=reverse_y,
+        transpose_order=(remaining.index(y_dimension), remaining.index(x_dimension)),
+        crs=resolve_crs(dataset, variable, x_coordinate, y_coordinate),
+    )
 
 
-def read_field(layer: tuple[Any, Any, Any, tuple[int, int], bool, bool, tuple[int, int]], time_dimension: str, position: int) -> np.ndarray:
-    variable, _, _, _, reverse_x, reverse_y, transpose_order = layer
-    indexers = tuple(position if dimension == time_dimension else slice(None) for dimension in variable.dimensions)
+def read_field(layer: Layer, position: int) -> np.ndarray:
+    indexers = tuple(position if dimension == layer.time_dimension else slice(None)
+                     for dimension in layer.variable.dimensions)
     data = np.ma.filled(
-        np.ma.transpose(np.ma.asarray(variable[indexers]), axes=transpose_order).astype(np.float64),
+        np.ma.transpose(np.ma.asarray(layer.variable[indexers]), axes=layer.transpose_order).astype(np.float64),
         np.nan,
     )
-    if reverse_y:
+    if layer.reverse_y:
         data = data[::-1, :]
-    if reverse_x:
+    if layer.reverse_x:
         data = data[:, ::-1]
-    data[~np.isfinite(data)] = np.nan
     return data
 
 
-def plot_aggregate(
-    variable: str,
-    times: np.ndarray,
-    mean_a: np.ndarray,
-    mean_b: np.ndarray,
-    label_a: str,
-    label_b: str,
-    path: Path,
-) -> None:
-    fig, ax = plt.subplots(figsize=(12, 5))
-    ax.plot(times, mean_a, lw=0.8, label=label_a)
-    ax.plot(times, mean_b, lw=0.8, label=label_b)
-    ax.set_ylabel(f"Spatial mean {variable}")
-    ax.set_title(f"{variable}: {label_a} vs {label_b} (aggregate over valid pixels)")
-    ax.legend()
-    ax.grid(alpha=0.3)
-    fig.autofmt_xdate()
-    fig.tight_layout()
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
+def read_series(layer: Layer, row_index: int, column_index: int) -> np.ndarray:
+    raw_row = layer.y.size - 1 - row_index if layer.reverse_y else row_index
+    raw_column = layer.x.size - 1 - column_index if layer.reverse_x else column_index
+    indexers = []
+    for dimension in layer.variable.dimensions:
+        if dimension == layer.time_dimension:
+            indexers.append(slice(None))
+        elif dimension == layer.y_dimension:
+            indexers.append(raw_row)
+        else:
+            indexers.append(raw_column)
+    return np.ma.filled(np.ma.asarray(layer.variable[tuple(indexers)]).astype(np.float64), np.nan)
 
 
-def plot_difference_series(
-    variable: str,
-    times: np.ndarray,
-    msd: np.ndarray,
-    mean_diff: np.ndarray,
-    label_a: str,
-    label_b: str,
-    path: Path,
-) -> None:
-    fig, (ax_msd, ax_bias) = plt.subplots(2, 1, figsize=(12, 7), sharex=True)
-    ax_msd.plot(times, msd, lw=0.8, color="tab:red")
-    ax_msd.set_ylabel("MSD")
-    ax_msd.set_title(f"{variable}: {label_a} minus {label_b}")
-    ax_msd.grid(alpha=0.3)
-    ax_bias.plot(times, mean_diff, lw=0.8, color="tab:gray")
-    ax_bias.axhline(0, color="k", lw=0.6)
-    ax_bias.set_ylabel("Mean difference")
-    ax_bias.grid(alpha=0.3)
-    fig.autofmt_xdate()
-    fig.tight_layout()
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
+def merge_moments(count: int, mean: float, m2: float, values: np.ndarray) -> tuple[int, float, float]:
+    batch_count = values.size
+    batch_mean = float(np.sum(values, dtype=np.float64)) / batch_count
+    batch_m2 = float(np.sum((values - batch_mean) ** 2, dtype=np.float64))
+    total = count + batch_count
+    delta = batch_mean - mean
+    return total, mean + delta * batch_count / total, m2 + batch_m2 + delta * delta * count * batch_count / total
 
 
-def plot_pixel_maps(
-    variable: str,
-    msd_map: np.ndarray,
-    bias_map: np.ndarray,
-    transform: Any,
-    label_a: str,
-    label_b: str,
-    path: Path,
-) -> None:
-    height, width = msd_map.shape
-    left = transform.c
-    top = transform.f
-    extent = (left, left + width * transform.a, top + height * transform.e, top)
-
-    fig, (ax_msd, ax_bias) = plt.subplots(1, 2, figsize=(14, 6))
-    image_msd = ax_msd.imshow(msd_map, extent=extent, origin="upper", cmap="viridis")
-    ax_msd.set_title("Time-mean MSD per pixel")
-    fig.colorbar(image_msd, ax=ax_msd, shrink=0.8)
-
-    finite_bias = np.abs(bias_map[np.isfinite(bias_map)])
-    limit = float(finite_bias.max()) if finite_bias.size else 0.0
-    image_bias = ax_bias.imshow(
-        bias_map, extent=extent, origin="upper", cmap="RdBu_r", vmin=-limit, vmax=limit
-    )
-    ax_bias.set_title(f"Time-mean difference per pixel ({label_a} - {label_b})")
-    fig.colorbar(image_bias, ax=ax_bias, shrink=0.8)
-
-    fig.suptitle(f"{variable}: pixel-level comparison")
-    fig.tight_layout()
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
+def difference_palette(low: float, high: float) -> list[str]:
+    values = np.linspace(low, high, 256)
+    normalized = np.zeros_like(values)
+    if low < 0:
+        normalized[values < 0] = values[values < 0] / abs(low)
+    if high > 0:
+        normalized[values > 0] = values[values > 0] / high
+    positions = 0.5 + 0.5 * np.sign(normalized) * np.abs(normalized) ** 0.6
+    return [to_hex(color) for color in colormaps["RdBu"](positions)]
 
 
-def compare_pair(
-    variable: str,
-    label_a: str,
-    dataset_a: Dataset,
-    index_a: dict[datetime, int],
-    label_b: str,
-    dataset_b: Dataset,
-    index_b: dict[datetime, int],
-    output_directory: Path,
-) -> None:
-    common = select_timestamps(sorted(set(index_a) & set(index_b)))
+@dataclass(frozen=True)
+class Comparison:
+    label_a: str
+    label_b: str
+    layer_a: Layer
+    layer_b: Layer
+    times: np.ndarray
+    positions_a: np.ndarray
+    positions_b: np.ndarray
+    color_limit: float
+
+
+def pair_label(pair: tuple[str, str]) -> str:
+    return f"{pair[0]} minus {pair[1]}"
+
+
+def load_comparison(datasets: dict[str, Dataset], indexes: dict[str, dict[datetime, int]],
+                    pair: tuple[str, str], variable: str) -> Comparison:
+    label_a, label_b = pair
+    layer_a = prepare_layer(datasets[label_a], variable)
+    layer_b = prepare_layer(datasets[label_b], variable)
+    same_grid = (layer_a.x.shape == layer_b.x.shape and layer_a.y.shape == layer_b.y.shape
+                 and np.allclose(layer_a.x, layer_b.x) and np.allclose(layer_a.y, layer_b.y)
+                 and layer_a.crs == layer_b.crs)
+    if not same_grid:
+        raise ValueError(f"{label_a!r} and {label_b!r} are not on the same grid; resample before comparing.")
+
+    common = select_timestamps(sorted(set(indexes[label_a]) & set(indexes[label_b])))
     if not common:
         raise ValueError(f"No common timestamps for {label_a!r} and {label_b!r} in the selected range.")
-    print(f"{variable}: {label_a} vs {label_b}: {len(common)} common timestamps.")
+    positions_a = [indexes[label_a][timestamp] for timestamp in common]
+    positions_b = [indexes[label_b][timestamp] for timestamp in common]
 
-    layer_a = prepare_layer(dataset_a, variable)
-    layer_b = prepare_layer(dataset_b, variable)
-    _, transform_a, crs_a, shape_a, _, _, _ = layer_a
-    _, transform_b, crs_b, shape_b, _, _, _ = layer_b
-    if shape_a != shape_b or transform_a != transform_b or crs_a != crs_b:
-        raise ValueError(f"{label_a!r} and {label_b!r} are not on the same grid; resample before comparing.")
-    output_directory.mkdir(parents=True, exist_ok=True)
-    pair_prefix = f"{slugify(variable)}_{slugify(label_a)}vs{slugify(label_b)}"
-    time_dimension_a = dataset_a.variables[TIME_VARIABLE].dimensions[0]
-    time_dimension_b = dataset_b.variables[TIME_VARIABLE].dimensions[0]
+    count, mean, m2 = 0, 0.0, 0.0
+    for position_a, position_b in tqdm(zip(positions_a, positions_b), total=len(common),
+                                       desc=f"{variable}: {label_a} minus {label_b}", unit="timestep"):
+        difference = read_field(layer_a, position_a) - read_field(layer_b, position_b)
+        valid = difference[np.isfinite(difference)]
+        if valid.size:
+            count, mean, m2 = merge_moments(count, mean, m2, valid)
+    if count == 0:
+        raise ValueError(f"No overlapping valid values for {label_a!r} and {label_b!r}.")
 
-    count = np.zeros(shape_a)
-    sum_diff = np.zeros(shape_a)
-    sum_sq = np.zeros(shape_a)
-    rows: list[tuple[datetime, float, float, float, float, float, int]] = []
-
-    for timestamp in tqdm(common, desc=f"{variable}: {label_a} vs {label_b}", unit="timestep"):
-        a = read_field(layer_a, time_dimension_a, index_a[timestamp])
-        b = read_field(layer_b, time_dimension_b, index_b[timestamp])
-        valid = np.isfinite(a) & np.isfinite(b)
-        n_valid = int(valid.sum())
-        if n_valid == 0:
-            rows.append((timestamp, np.nan, np.nan, np.nan, np.nan, np.nan, 0))
-            continue
-
-        a_values = a[valid]
-        b_values = b[valid]
-        diff = a_values - b_values
-        msd = float(np.mean(diff**2))
-        rows.append(
-            (
-                timestamp,
-                float(a_values.mean()),
-                float(b_values.mean()),
-                float(diff.mean()),
-                msd,
-                float(np.sqrt(msd)),
-                n_valid,
-            )
-        )
-        count[valid] += 1
-        sum_diff[valid] += diff
-        sum_sq[valid] += diff**2
-
-    with np.errstate(invalid="ignore", divide="ignore"):
-        msd_map = np.where(count > 0, sum_sq / count, np.nan)
-        bias_map = np.where(count > 0, sum_diff / count, np.nan)
-
-    csv_path = output_directory / f"{pair_prefix}_timeseries_stats.csv"
-    with csv_path.open("w", newline="") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(
-            ["time", f"mean_{slugify(label_a)}", f"mean_{slugify(label_b)}", "mean_difference", "msd", "rmse", "n_valid_pixels"]
-        )
-        for row in rows:
-            writer.writerow([row[0].isoformat(sep=" ")] + list(row[1:]))
-
-    times = np.array([row[0] for row in rows], dtype=object)
-    mean_a = np.array([row[1] for row in rows], dtype=float)
-    mean_b = np.array([row[2] for row in rows], dtype=float)
-    mean_diff = np.array([row[3] for row in rows], dtype=float)
-    msd_series = np.array([row[4] for row in rows], dtype=float)
-
-    plot_aggregate(
-        variable,
-        times,
-        mean_a,
-        mean_b,
-        label_a,
-        label_b,
-        output_directory / f"{pair_prefix}_aggregate_timeseries.png",
-    )
-    plot_difference_series(
-        variable,
-        times,
-        msd_series,
-        mean_diff,
-        label_a,
-        label_b,
-        output_directory / f"{pair_prefix}_difference_timeseries.png",
-    )
-    plot_pixel_maps(
-        variable,
-        msd_map,
-        bias_map,
-        transform_a,
-        label_a,
-        label_b,
-        output_directory / f"{pair_prefix}_pixel_maps.png",
+    standard_deviation = float(np.sqrt(max(0.0, m2 / count)))
+    color_limit = max(abs(mean - OUTLIER_STD_DEVS * standard_deviation),
+                      abs(mean + OUTLIER_STD_DEVS * standard_deviation))
+    return Comparison(
+        label_a=label_a,
+        label_b=label_b,
+        layer_a=layer_a,
+        layer_b=layer_b,
+        times=np.array(common, dtype="datetime64[ms]"),
+        positions_a=np.array(positions_a, dtype=np.int64),
+        positions_b=np.array(positions_b, dtype=np.int64),
+        color_limit=float(color_limit) or 0.5,
     )
 
-    finite_msd = msd_series[np.isfinite(msd_series)]
-    print(f"Mean MSD over the period: {finite_msd.mean():.4e}" if finite_msd.size else "No valid pixels over the selected period.")
-    print(f"Outputs written to {output_directory}")
+
+def get_comparison(datasets: dict[str, Dataset], indexes: dict[str, dict[datetime, int]],
+                   cache: dict[tuple[tuple[str, str], str], Comparison],
+                   pair: tuple[str, str], variable: str) -> Comparison:
+    key = (pair, variable)
+    if key not in cache:
+        cache[key] = load_comparison(datasets, indexes, pair, variable)
+    return cache[key]
+
+
+def build_document(doc, datasets, indexes, cache):
+    pairs = {pair_label(pair): pair for pair in COMPARISON_PAIRS}
+    doc.title = "Run comparison"
+    state: dict[str, Optional[Comparison]] = {"comparison": None}
+
+    comparison_select = Select(title="Comparison", value=next(iter(pairs)), options=list(pairs), width=260)
+    variable_select = Select(title="Variable", value=VARIABLES[0], options=list(VARIABLES), width=150)
+    slider = Slider(start=0, end=1, value=0, step=1, title="Time index",
+                    sizing_mode="stretch_width", align="center")
+    status = Div(text="Click a map pixel to view its history.", sizing_mode="stretch_width")
+    time_label = Div(text="", sizing_mode="stretch_width", styles={"text-align": "center"})
+
+    mapper = LinearColorMapper(palette=difference_palette(-1, 1), low=-1, high=1, nan_color="#eeeeee")
+    image_source = ColumnDataSource(data=dict(image=[np.zeros((1, 1))], x=[0.0], y=[0.0], dw=[1.0], dh=[1.0]))
+    marker_source = ColumnDataSource(data=dict(x=[], y=[]))
+    series_source = ColumnDataSource(data=dict(time=[], a=[], b=[], difference=[]))
+
+    map_title = Title(text="Difference")
+    map_x_range = Range1d(start=0, end=1)
+    map_y_range = Range1d(start=0, end=1)
+    map_plot = figure(title=map_title, frame_width=MAP_WIDTH, frame_height=MAP_WIDTH,
+                      x_range=map_x_range, y_range=map_y_range,
+                      x_axis_label="Easting (m)", y_axis_label="Northing (m)", match_aspect=True,
+                      tools="pan,wheel_zoom,box_zoom,reset,save", active_scroll="wheel_zoom")
+    map_plot.xaxis.ticker = BasicTicker(desired_num_ticks=3)
+    map_plot.xaxis.formatter = NumeralTickFormatter(format="0,0")
+    image_renderer = map_plot.add_glyph(image_source, Image(image="image", x="x", y="y", dw="dw", dh="dh",
+                                                            color_mapper=mapper))
+    map_plot.scatter(x="x", y="y", source=marker_source, marker="cross", size=16, line_width=3, color="#d62728")
+    map_plot.add_tools(HoverTool(renderers=[image_renderer], tooltips=[("Easting", "$x{0.0}"),
+                                                                       ("Northing", "$y{0.0}"),
+                                                                       ("Difference (m)", "@image{0.00}")]))
+    map_plot.add_layout(ColorBar(color_mapper=mapper, title="m"), "right")
+
+    elevation_title = Title(text="Elevation at selected pixel")
+    difference_title = Title(text="Difference at selected pixel")
+    elevation_plot = figure(title=elevation_title, width=700, height=300, sizing_mode="stretch_width",
+                            x_axis_type="datetime", y_axis_label="Elevation (m)",
+                            tools="pan,wheel_zoom,box_zoom,reset,save", active_scroll="wheel_zoom")
+    elevation_plot.line("time", "a", source=series_source, color="#157a73", line_width=2, legend_label="A")
+    elevation_plot.line("time", "b", source=series_source, color="#cc6a27", line_width=2, legend_label="B")
+    elevation_plot.legend.location = "top_left"
+    difference_plot = figure(title=difference_title, width=700, height=280,
+                             sizing_mode="stretch_width", x_axis_type="datetime", x_range=elevation_plot.x_range,
+                             y_axis_label="Difference (m)", tools="pan,wheel_zoom,box_zoom,reset,save",
+                             active_scroll="wheel_zoom")
+    difference_plot.line("time", "difference", source=series_source, color="#b63e45", line_width=2)
+    time_markers = [Span(location=0, dimension="height", line_color="#4a4a4a", line_dash="dashed")
+                    for _ in range(2)]
+    elevation_plot.add_layout(time_markers[0])
+    difference_plot.add_layout(time_markers[1])
+
+    def show_frame(index):
+        comparison = state["comparison"]
+        if comparison is None:
+            return
+        index = max(0, min(len(comparison.times) - 1, int(index)))
+        layer = comparison.layer_a
+        frame = (read_field(layer, int(comparison.positions_a[index]))
+                 - read_field(comparison.layer_b, int(comparison.positions_b[index])))
+        image_source.data = dict(image=[frame], x=[layer.left], y=[layer.bottom], dw=[layer.width], dh=[layer.height])
+        marker_time = int(comparison.times[index].astype(np.int64))
+        for marker in time_markers:
+            marker.location = marker_time
+        time_label.text = str(comparison.times[index])[:16].replace("T", " ")
+
+    def apply_selection():
+        try:
+            comparison = get_comparison(datasets, indexes, cache, pairs[comparison_select.value],
+                                        variable_select.value)
+        except ValueError as error:
+            status.text = f"Cannot load selection: {error}"
+            return
+        state["comparison"] = comparison
+        layer = comparison.layer_a
+        map_x_range.start, map_x_range.end = layer.left, layer.left + layer.width
+        map_y_range.start, map_y_range.end = layer.bottom, layer.bottom + layer.height
+        map_plot.frame_height = round(MAP_WIDTH * layer.height / layer.width)
+        map_title.text = f"{pair_label((comparison.label_a, comparison.label_b))}: {variable_select.value}"
+        elevation_title.text = f"A = {comparison.label_a}, B = {comparison.label_b}: elevation at selected pixel"
+        difference_title.text = f"{pair_label((comparison.label_a, comparison.label_b))} at selected pixel"
+        mapper.palette = difference_palette(-comparison.color_limit, comparison.color_limit)
+        mapper.low, mapper.high = -comparison.color_limit, comparison.color_limit
+        slider.end = len(comparison.times) - 1
+        slider.value = 0
+        marker_source.data = dict(x=[], y=[])
+        series_source.data = dict(time=[], a=[], b=[], difference=[])
+        status.text = (f"Fixed color range: +/-{comparison.color_limit:.2f} m "
+                       f"({OUTLIER_STD_DEVS:g} sigma); click a map pixel to view its history.")
+        show_frame(0)
+
+    def select_pixel(event):
+        comparison = state["comparison"]
+        if comparison is None:
+            return
+        layer = comparison.layer_a
+        column_index = int(np.floor((event.x - layer.left) / layer.cell_x))
+        row_index = int(np.floor((event.y - layer.bottom) / layer.cell_y))
+        if not (0 <= row_index < layer.y.size and 0 <= column_index < layer.x.size):
+            status.text = "Click inside the raster grid."
+            return
+        a = read_series(layer, row_index, column_index)[comparison.positions_a]
+        b = read_series(comparison.layer_b, row_index, column_index)[comparison.positions_b]
+        difference = a - b
+        if not np.isfinite(difference).any():
+            status.text = "This pixel has no valid data for the selected comparison."
+            return
+        marker_source.data = dict(x=[layer.left + (column_index + 0.5) * layer.cell_x],
+                                  y=[layer.bottom + (row_index + 0.5) * layer.cell_y])
+        series_source.data = dict(time=comparison.times, a=a, b=b, difference=difference)
+        status.text = (f"Pixel: row {row_index + 1} from south, column {column_index + 1} from west; "
+                       f"A = {comparison.label_a}, B = {comparison.label_b}")
+
+    comparison_select.on_change("value", lambda attr, old, new: apply_selection())
+    variable_select.on_change("value", lambda attr, old, new: apply_selection())
+    slider.on_change("value_throttled", lambda attr, old, new: show_frame(new))
+    map_plot.on_event(Tap, select_pixel)
+    apply_selection()
+
+    controls = row(comparison_select, variable_select, align="center")
+    map_column = column(slider, time_label, map_plot, sizing_mode="stretch_width")
+    charts = column(status, elevation_plot, difference_plot, sizing_mode="stretch_width")
+    plots = row(map_column, charts, spacing=20, sizing_mode="stretch_width")
+    title = Div(text="<h2>Run comparison</h2>", sizing_mode="stretch_width", styles={"text-align": "center"})
+    doc.add_root(column(title, controls, plots, sizing_mode="stretch_width", align="center"))
+
+
+def create_dashboard_server(datasets, indexes, cache, port):
+    def stop_if_no_sessions():
+        if not server.get_sessions("/"):
+            print("Dashboard closed; stopping server.", flush=True)
+            server.stop()
+            server.io_loop.stop()
+
+    def on_session_destroyed(session_context):
+        server.io_loop.add_callback(stop_if_no_sessions)
+
+    def initialize_document(doc):
+        build_document(doc, datasets, indexes, cache)
+        doc.on_session_destroyed(on_session_destroyed)
+
+    app = Application(FunctionHandler(initialize_document), DocumentLifecycleHandler())
+    server = Server({"/": app}, address="127.0.0.1", port=port,
+                    allow_websocket_origin=[f"localhost:{port}", f"127.0.0.1:{port}"],
+                    check_unused_sessions_milliseconds=1000, unused_session_lifetime_milliseconds=2000)
+    return server
 
 
 # -----------------------------------------------------------------------
@@ -309,15 +420,18 @@ def compare_pair(
 
 
 def main() -> None:
+    for _, path in INPUT_DATASETS:
+        if not path.is_file():
+            raise FileNotFoundError(f"Input not found: {path}.")
     with ExitStack() as stack:
         datasets = {label: stack.enter_context(Dataset(path, "r")) for label, path in INPUT_DATASETS}
         indexes = {label: index_dataset(dataset) for label, dataset in datasets.items()}
-        for variable in VARIABLES:
-            for label_a, label_b in COMPARISON_PAIRS:
-                compare_pair(
-                    variable, label_a, datasets[label_a], indexes[label_a],
-                    label_b, datasets[label_b], indexes[label_b], OUTPUT_DIRECTORY,
-                )
+        cache: dict[tuple[tuple[str, str], str], Comparison] = {}
+        server = create_dashboard_server(datasets, indexes, cache, PORT)
+        server.start()
+        print(f"Dashboard: http://localhost:{PORT}/", flush=True)
+        server.show("/")
+        server.io_loop.start()
 
 
 if __name__ == "__main__":

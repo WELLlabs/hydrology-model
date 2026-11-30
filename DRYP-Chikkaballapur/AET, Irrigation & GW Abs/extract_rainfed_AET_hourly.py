@@ -195,7 +195,7 @@ def extract_rainfed_aet_hourly() -> int:
 					if reverse_y:
 						frame = frame[::-1, :]
 					frame[~np.isfinite(frame)] = np.nan
-					stamp = timestamps[source_index].strftime("%Y%m%d%H")
+					stamp = timestamps[source_index].strftime("%Y-%m-%dT%H-%M-%S")
 					write_geotiff(
 						OUTPUT_GEOTIFF_DIR / str(year) / f"{OUTPUT_PREFIX}_{stamp}.tif",
 						frame, transform, crs, units,

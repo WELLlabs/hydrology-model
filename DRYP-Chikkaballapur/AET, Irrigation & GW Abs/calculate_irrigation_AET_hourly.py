@@ -273,7 +273,7 @@ def calculate_irrigation_aet_hourly() -> tuple[int, list[datetime]]:
 							if rainfed_reverse_y:
 								rainfed_frame = rainfed_frame[::-1, :]
 							frame = np.maximum(satellite_frame - rainfed_frame, 0).astype(np.float32)
-						stamp = timestamp.strftime("%Y%m%d%H")
+						stamp = timestamp.strftime("%Y-%m-%dT%H-%M-%S")
 						write_geotiff(
 							OUTPUT_DIR / f"{year}_250m" / f"{OUTPUT_PREFIX}_{stamp}.tif",
 							frame, transform, crs, satellite_units,

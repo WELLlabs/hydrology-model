@@ -230,7 +230,7 @@ def calculate_gw_abstraction_hourly() -> int:
 				frame = negative_abstraction_frame(frame)
 				output_abstraction[index] = np.where(np.isfinite(frame), frame, NODATA)
 				geotiff_frame = frame[::-1, :] if reverse_y else frame
-				stamp = timestamp.strftime("%Y%m%d%H")
+				stamp = timestamp.strftime("%Y-%m-%dT%H-%M-%S")
 				write_geotiff(
 					OUTPUT_DIR / f"{timestamp.year}_250m" / f"{OUTPUT_PREFIX}_{stamp}.tif",
 					geotiff_frame, transform, crs, OUTPUT_UNITS,

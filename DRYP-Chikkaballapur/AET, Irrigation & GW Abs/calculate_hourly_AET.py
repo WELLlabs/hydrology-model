@@ -384,7 +384,7 @@ def calculate_hourly_aet() -> tuple[int, int]:
 					aet_30m[~np.isfinite(aet_30m)] = np.nan
 					aet_target = aggregate_frame(aet_30m, row_weights, column_weights)
 					aet_target[~target_mask] = np.nan
-					stamp = timestamp.strftime("%Y%m%d%H")
+					stamp = timestamp.strftime("%Y-%m-%dT%H-%M-%S")
 					out_target_dir = OUTPUT_TARGET_DIR / f"{timestamp.year}_{TARGET_RESOLUTION_M}m"
 					write_frame(out_target_dir / f"{OUTPUT_TARGET_PREFIX}_{TARGET_RESOLUTION_M}m_{stamp}.tif", aet_target, target_transform, target_crs)
 					hours = (timestamp - TIME_ORIGIN).total_seconds() / 3600
